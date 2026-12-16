@@ -159,6 +159,26 @@ class BrowserToolProvider(private val context: Context) : ToolProvider {
                 required = listOf("name"),
             ),
             tool(
+                "browser_fill_login",
+                "Fill the user's saved login for the current site from the secure vault " +
+                    "and optionally submit. The username/password are typed directly into " +
+                    "the page; you never see them and must never ask the user to paste " +
+                    "credentials into chat. Open the site's sign-in page first. If no " +
+                    "login is saved, ask the user to add one in the browser vault or " +
+                    "take over the browser themselves.",
+                mapOf(
+                    "site" to ToolProperty(
+                        "string",
+                        "Site the login belongs to (e.g. github.com). Optional; " +
+                            "defaults to the current page's site.",
+                    ),
+                    "submit" to ToolProperty(
+                        "boolean",
+                        "Submit the sign-in form after filling. Default false.",
+                    ),
+                ),
+            ),
+            tool(
                 "browser_show",
                 "Show the browser to the user on screen so they can watch or take over " +
                     "(e.g. log in, solve a captcha, enter a code). The same page/session " +
@@ -201,6 +221,13 @@ class BrowserToolProvider(private val context: Context) : ToolProvider {
     ): ToolExecutionResult {
         val canonical = BuiltInToolNames.canonical(name)
         require(canonical in TOOL_NAMES) { "Unknown browser tool: $name" }
+        if (BrowserController.userControl.value) {
+            return error(
+                "The user has taken over the browser and is controlling it " +
+                    "themselves. Agent browser tools are paused until they hand " +
+                    "control back. Tell the user you are waiting, then retry later.",
+            )
+        }
         if (canonical in DOWNLOAD_TOOL_NAMES &&
             !BrowserDownloadsPref.isEnabled(appContext)
         ) {
@@ -276,6 +303,9 @@ class BrowserToolProvider(private val context: Context) : ToolProvider {
                         str("name") ?: return error("browser_download_delete needs a name."),
                     ),
                 )
+                "browser_fill_login" -> text(
+                    BrowserController.fillLogin(appContext, str("site"), bool("submit")),
+                )
                 "browser_show" -> {
                     val intent = android.content.Intent(
                         appContext,
@@ -329,6 +359,7 @@ class BrowserToolProvider(private val context: Context) : ToolProvider {
         "browser_wait" -> ToolPresentationMetadata("Wait")
         "browser_screenshot" -> ToolPresentationMetadata("Screenshot")
         "browser_show" -> ToolPresentationMetadata("Show browser")
+        "browser_fill_login" -> ToolPresentationMetadata("Fill saved login")
         "browser_fetch" -> ToolPresentationMetadata("Fetch page")
         "browser_download" -> ToolPresentationMetadata("Download")
         "browser_downloads" -> ToolPresentationMetadata("Downloads")
@@ -355,6 +386,7 @@ class BrowserToolProvider(private val context: Context) : ToolProvider {
             "browser_wait",
             "browser_screenshot",
             "browser_show",
+            "browser_fill_login",
             "browser_fetch",
             "browser_download",
             "browser_downloads",

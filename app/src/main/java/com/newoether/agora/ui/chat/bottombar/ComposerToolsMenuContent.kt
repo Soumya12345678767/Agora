@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
@@ -257,6 +258,25 @@ internal fun ComposerToolsMenuContent(
             },
             enabled = toolControlsEnabled,
             onClick = { onWebSearchToggle(!webSearchEnabled) }
+        )
+        val browserContext = LocalContext.current
+        AgoraDropdownMenuItem(
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Language, null, modifier = Modifier.size(CHAT_DROPDOWN_MENU_ICON_SIZE_DP.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("Live Browser")
+                }
+            },
+            onClick = {
+                activeMenu = null
+                browserContext.startActivity(
+                    android.content.Intent(
+                        browserContext,
+                        com.newoether.agora.BrowserActivity::class.java,
+                    ),
+                )
+            },
         )
     }
     if (showShell) {

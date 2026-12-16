@@ -12,6 +12,9 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -68,6 +71,22 @@ object BrowserController {
         private set
 
     val isOpen: Boolean get() = webView != null
+
+    /**
+     * True while the user has taken over the live browser. Agent tools are paused
+     * (they return "user has control") until the user hands control back.
+     */
+    private val _userControl = MutableStateFlow(false)
+    val userControl: StateFlow<Boolean> = _userControl.asStateFlow()
+    fun setUserControl(value: Boolean) {
+        _userControl.value = value
+        setStatus(if (value) "You have control — agent paused" else "Agent has control")
+    }
+
+    /** One-line description of what the agent is doing right now, for the live view. */
+    private val _status = MutableStateFlow("Idle")
+    val status: StateFlow<String> = _status.asStateFlow()
+    fun setStatus(value: String) { _status.value = value }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(context: Context): WebView {
@@ -191,6 +210,7 @@ object BrowserController {
 
     suspend fun open(context: Context, url: String): String {
         val target = normalizeUrl(url)
+        setStatus("Opening $target")
         withContext(Dispatchers.Main) {
             val wv = ensureWebView(context)
             pageLoading = true
@@ -202,6 +222,7 @@ object BrowserController {
     }
 
     suspend fun back(context: Context): String {
+        setStatus("Going back")
         withContext(Dispatchers.Main) {
             val wv = ensureWebView(context)
             if (wv.canGoBack()) {
@@ -215,6 +236,7 @@ object BrowserController {
     }
 
     suspend fun forward(context: Context): String {
+        setStatus("Going forward")
         withContext(Dispatchers.Main) {
             val wv = ensureWebView(context)
             if (wv.canGoForward()) {
@@ -228,6 +250,7 @@ object BrowserController {
     }
 
     suspend fun reload(context: Context): String {
+        setStatus("Reloading page")
         withContext(Dispatchers.Main) {
             val wv = ensureWebView(context)
             pageLoading = true
@@ -298,6 +321,7 @@ object BrowserController {
             !text.isNullOrBlank() -> clickByTextJs(text)
             else -> return "browser_click needs one of: index (from browser_snapshot), text, or selector."
         }
+        setStatus("Clicking…")
         val result = unwrap(eval(context, script))
         if (result == null || result.startsWith("not-found")) {
             return "Element not found (${result ?: "no result"}). Call browser_snapshot to see current elements and their indexes."
@@ -322,6 +346,7 @@ object BrowserController {
             !selector.isNullOrBlank() -> typeBySelectorJs(selector, text, submit)
             else -> return "browser_type needs index (from browser_snapshot) or selector, plus text."
         }
+        setStatus("Typing…")
         val result = unwrap(eval(context, script))
         if (result == null || result.startsWith("not-found")) {
             return "Field not found (${result ?: "no result"}). Call browser_snapshot to see current fields and their indexes."
@@ -341,6 +366,7 @@ object BrowserController {
             "bottom" -> Int.MAX_VALUE / 2
             else -> px
         }
+        setStatus("Scrolling " + direction.lowercase())
         eval(context, "window.scrollBy(0, $dy); 'ok'")
         delay(500)
         return snapshot(context)
@@ -377,6 +403,73 @@ object BrowserController {
         out.toByteArray()
     }
 
+
+
+    /**
+     * Fill the saved login for this site from the credential vault. The username and
+     * password are written straight into the page fields; they are never returned to
+     * the model (only success/failure), never logged, and the fill is refused unless
+     * the current page is on the credential's own site.
+     */
+    suspend fun fillLogin(context: Context, site: String?, submit: Boolean): String {
+        if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
+        val entry = CredentialVault.findForPage(context, site, currentUrl)
+            ?: return "No saved login in the vault matches the current page " +
+                "($currentUrl). Ask the user to add one in the browser vault " +
+                "(browser screen > Vault), or to log in themselves via takeover. " +
+                "Do not ask the user to paste credentials into chat."
+        setStatus("Filling saved login for ${entry.site}")
+        val script = """
+            (function() {
+              $CURSOR_JS
+              var pw = document.querySelector('input[type="password"]');
+              if (!pw) return 'no-password-field';
+              var inputs = Array.prototype.slice.call(
+                document.querySelectorAll('input:not([type="hidden"]):not([type="submit"])' +
+                  ':not([type="button"]):not([type="checkbox"]):not([type="radio"])'));
+              var pwIndex = inputs.indexOf(pw);
+              var user = null;
+              for (var i = pwIndex - 1; i >= 0; i--) {
+                var t = (inputs[i].type || 'text').toLowerCase();
+                if (t === 'text' || t === 'email' || t === 'tel' || t === 'search' || t === '') {
+                  user = inputs[i]; break;
+                }
+              }
+              function setVal(el, value) {
+                el.scrollIntoView({block: 'center'});
+                el.focus();
+                var setter = Object.getOwnPropertyDescriptor(
+                  window.HTMLInputElement.prototype, 'value');
+                if (setter && setter.set) setter.set.call(el, value); else el.value = value;
+                el.dispatchEvent(new Event('input', {bubbles: true}));
+                el.dispatchEvent(new Event('change', {bubbles: true}));
+              }
+              if (user) setVal(user, ${JSONObject.quote(entry.username)});
+              setVal(pw, ${JSONObject.quote(entry.password)});
+              var r = pw.getBoundingClientRect();
+              agoraCursor(r.left + Math.min(24, r.width / 2), r.top + r.height / 2);
+              if ($submit) {
+                var form = pw.form;
+                var btn = form && form.querySelector(
+                  'button[type="submit"], input[type="submit"], button:not([type])');
+                if (btn) btn.click();
+                else if (form) { if (form.requestSubmit) form.requestSubmit(); else form.submit(); }
+              }
+              return 'ok';
+            })()
+        """.trimIndent()
+        val result = unwrap(eval(context, script))
+        if (result != "ok") {
+            return "Saved login for ${entry.site} exists, but no password field was " +
+                "found on this page. Open the site's sign-in page first, then retry."
+        }
+        delay(600)
+        awaitLoad(20_000)
+        settle()
+        return "Filled the saved login for ${entry.site}" +
+            (if (submit) " and submitted" else "") +
+            ". Credentials were not shown.\n\n" + snapshot(context)
+    }
 
     // --- Downloads: capped, app-specific storage ---
 
@@ -604,11 +697,12 @@ object BrowserController {
             el.setAttribute('data-agora-idx', String(idx));
             var kind = el.tagName.toLowerCase();
             if (kind === 'input') kind = 'input:' + (el.type || 'text');
-            var label = (el.innerText || el.value || el.getAttribute('aria-label') ||
+            var label = (el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') ||
                          el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 80);
             var extra = '';
             if (el.tagName === 'A' && el.href) extra = el.href.slice(0, 120);
             else if (el.placeholder) extra = 'placeholder: ' + el.placeholder.slice(0, 60);
+            else if (kind === 'input:password') extra = el.value ? 'value: •••••••• (hidden)' : 'password field';
             else if (el.value && kind.indexOf('input') === 0) extra = 'value: ' + String(el.value).slice(0, 60);
             els.push({i: idx, kind: kind, label: label, extra: extra});
             idx++;
@@ -636,11 +730,40 @@ object BrowserController {
         })()
     """.trimIndent()
 
+
+    /**
+     * In-page agent cursor: a dot + expanding ring at the point the agent acts, so the
+     * user watching the live view sees exactly where it clicked/typed. Pure DOM overlay,
+     * removed after ~1.4s. [x]/[y] are viewport CSS pixels.
+     */
+    private val CURSOR_JS = """
+        function agoraCursor(x, y) {
+          var old = document.getElementById('agora-agent-cursor');
+          if (old) old.remove();
+          var d = document.createElement('div');
+          d.id = 'agora-agent-cursor';
+          d.style.cssText = 'position:fixed;left:' + x + 'px;top:' + y + 'px;' +
+            'width:14px;height:14px;margin:-7px 0 0 -7px;border-radius:50%;' +
+            'background:rgba(37,99,235,.9);border:2px solid #fff;z-index:2147483647;' +
+            'pointer-events:none;box-shadow:0 0 0 0 rgba(37,99,235,.55);' +
+            'transition:box-shadow .9s ease-out,opacity .4s ease-in .9s;';
+          document.documentElement.appendChild(d);
+          requestAnimationFrame(function() {
+            d.style.boxShadow = '0 0 0 26px rgba(37,99,235,0)';
+            d.style.opacity = '0';
+          });
+          setTimeout(function() { d.remove(); }, 1400);
+        }
+    """.trimIndent()
+
     private fun clickJs(targetExpr: String): String = """
         (function() {
+          $CURSOR_JS
           var el = $targetExpr;
           if (!el) return 'not-found';
           el.scrollIntoView({block: 'center'});
+          var r = el.getBoundingClientRect();
+          agoraCursor(r.left + r.width / 2, r.top + r.height / 2);
           var label = (el.innerText || el.value || el.getAttribute('aria-label') || el.tagName)
             .trim().replace(/\s+/g, ' ').slice(0, 80);
           el.focus && el.focus();
@@ -679,9 +802,12 @@ object BrowserController {
 
     private fun typeJs(targetExpr: String, text: String, submit: Boolean): String = """
         (function() {
+          $CURSOR_JS
           var el = $targetExpr;
           if (!el) return 'not-found';
           el.scrollIntoView({block: 'center'});
+          var r = el.getBoundingClientRect();
+          agoraCursor(r.left + Math.min(24, r.width / 2), r.top + r.height / 2);
           el.focus();
           var value = ${JSONObject.quote(text)};
           var proto = el.tagName === 'TEXTAREA'

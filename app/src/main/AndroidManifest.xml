@@ -94,6 +94,13 @@
             android:windowSoftInputMode="adjustResize" />
 
         <activity
+            android:name=".VaultActivity"
+            android:exported="false"
+            android:label="Credential Vault"
+            android:theme="@style/Theme.Agora"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
             android:name=".AskAgoraActivity"
             android:exported="true"
             android:label="@string/ask_agora_action"
