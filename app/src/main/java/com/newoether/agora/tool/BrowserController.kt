@@ -567,7 +567,7 @@ object BrowserController {
             if (label.isBlank()) m.groupValues[1] else "$label (${m.groupValues[1]})"
         }
         text = text
-            .replace(Regex("(?i)<br\s*/?>"), "\n")
+            .replace(Regex("(?i)<br\\s*/?>"), "\n")
             .replace(Regex("(?i)</(p|div|li|h[1-6]|tr|section|article)>"), "\n")
             .replace(Regex("<[^>]+>"), " ")
         text = text
