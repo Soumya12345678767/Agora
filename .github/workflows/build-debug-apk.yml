@@ -1,0 +1,25 @@
+name: Build Debug APK (browser fork)
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools ndk;28.2.13676358"
+      - name: Fetch prebuilt sherpa-onnx AAR (checksum-verified)
+        run: bash ./.github/fetch-sherpa-aar.sh
+      - name: Build debug APK
+        run: ./gradlew :app:assembleFdroidDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agora-browser-debug
+          path: app/build/outputs/apk/**/fdroid/debug/*.apk
