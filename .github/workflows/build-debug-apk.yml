@@ -20,8 +20,8 @@ jobs:
       - name: Fetch prebuilt sherpa-onnx AAR (checksum-verified)
         run: bash ./.github/fetch-sherpa-aar.sh
       - name: Build debug APK
-        run: chmod +x gradlew && ./gradlew :app:assembleFdroidDebug --stacktrace
+        run: chmod +x gradlew && ./gradlew :app:assembleFdroidRelease --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: agora-browser-debug
-          path: app/build/outputs/apk/**/fdroid/debug/*.apk
+          path: app/build/outputs/apk/**/fdroid/release/*.apk
