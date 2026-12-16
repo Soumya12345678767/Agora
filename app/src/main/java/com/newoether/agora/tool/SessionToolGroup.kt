@@ -44,7 +44,7 @@ internal enum class SessionToolGroup(val id: String, val linked: Boolean = false
             is MemoryToolProvider -> MEMORY
             is SkillToolProvider -> SKILLS
             is RagToolProvider -> PAST_CONVERSATIONS
-            is WebSearchToolProvider -> WEB
+            is WebSearchToolProvider, is BrowserToolProvider -> WEB
             is ShellToolProvider -> TERMINAL
             is ImageGenToolProvider -> IMAGE
             is TodoToolProvider, is GoalToolProvider -> TODO

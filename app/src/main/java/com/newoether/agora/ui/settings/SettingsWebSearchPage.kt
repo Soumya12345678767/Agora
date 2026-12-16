@@ -19,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
+import com.newoether.agora.tool.BrowserDownloadsPref
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.newoether.agora.R
@@ -35,6 +37,10 @@ import com.newoether.agora.ui.components.secretVisualTransformation
 @Composable
 fun SettingsWebSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
     val webSearchEnabled by viewModel.settings.webSearchEnabled.collectAsState()
+    val settingsContext = LocalContext.current
+    var browserDownloadsEnabled by remember {
+        mutableStateOf(BrowserDownloadsPref.isEnabled(settingsContext))
+    }
     val webSearchProvider by viewModel.settings.webSearchProvider.collectAsState()
     val webSearchApiKeys by viewModel.settings.webSearchApiKeys.collectAsState()
     val webSearchNumResults by viewModel.settings.webSearchNumResults.collectAsState()
@@ -69,6 +75,36 @@ fun SettingsWebSearchPage(viewModel: ChatViewModel, onBack: () -> Unit) {
                                 Switch(checked = webSearchEnabled, onCheckedChange = { viewModel.settings.setWebSearchEnabled(it) })
                             },
                             modifier = Modifier.clickable { viewModel.settings.setWebSearchEnabled(!webSearchEnabled) }
+                        )
+                    }
+
+                    add {
+                        SettingsItem(
+                            headlineContent = { Text("Browser downloads") },
+                            supportingContent = {
+                                Text(
+                                    "Let the model download files through the agent browser " +
+                                        "(200 MB total cap, app storage). Off by default; " +
+                                        "browsing and clicking work either way."
+                                )
+                            },
+                            leadingContent = { Icon(Icons.Rounded.Language, null, tint = MaterialTheme.colorScheme.primary) },
+                            trailingContent = {
+                                Switch(
+                                    checked = browserDownloadsEnabled,
+                                    onCheckedChange = {
+                                        browserDownloadsEnabled = it
+                                        BrowserDownloadsPref.setEnabled(settingsContext, it)
+                                    },
+                                )
+                            },
+                            modifier = Modifier.clickable {
+                                browserDownloadsEnabled = !browserDownloadsEnabled
+                                BrowserDownloadsPref.setEnabled(
+                                    settingsContext,
+                                    browserDownloadsEnabled,
+                                )
+                            }
                         )
                     }
 

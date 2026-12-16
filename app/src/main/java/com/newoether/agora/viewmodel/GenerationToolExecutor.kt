@@ -25,6 +25,7 @@ import com.newoether.agora.tool.ToolImageStore
 import com.newoether.agora.tool.ToolPresentationMetadata
 import com.newoether.agora.tool.ToolProvider
 import com.newoether.agora.tool.WebSearchToolProvider
+import com.newoether.agora.tool.BrowserToolProvider
 import com.newoether.agora.util.Constants
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -116,6 +117,7 @@ internal class GenerationToolExecutor private constructor(
                     MemoryToolProvider(memoryManager),
                     SkillToolProvider(skillManager),
                     WebSearchToolProvider(),
+                    BrowserToolProvider(app),
                     RagToolProvider(conversations, generatingConversationIds),
                     imageGenProvider,
                     shellProvider,
@@ -353,7 +355,12 @@ internal fun toolExecutionTimeoutMs(
     "image_generate" -> Constants.IMAGE_GENERATION_TIMEOUT_MS
     // Ask User owns one configured deadline for its whole question set.
     "ask_user" -> Long.MAX_VALUE
-    else -> defaultTimeoutMs
+    // Browser tools wait on real page loads.
+    else -> if (BuiltInToolNames.canonical(toolName).startsWith("browser_")) {
+        maxOf(defaultTimeoutMs, 120_000L)
+    } else {
+        defaultTimeoutMs
+    }
 }
 
 internal fun appendBoundedToolOutput(
