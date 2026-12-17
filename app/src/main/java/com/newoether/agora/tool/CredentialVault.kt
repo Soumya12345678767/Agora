@@ -28,6 +28,8 @@ object CredentialVault {
 
     internal data class Entry(val site: String, val username: String, val password: String)
 
+    private val lock = Any()
+
     private const val PREFS = "agora_browser_vault"
     private const val KEY_BLOB = "blob_v1"
     private const val KEY_ALIAS = "agora_browser_vault_key"
@@ -41,20 +43,28 @@ object CredentialVault {
         return host.removePrefix("www.")
     }
 
-    fun list(context: Context): List<EntryMeta> =
-        readAll(context).map { EntryMeta(it.site, it.username) }.sortedBy { it.site }
-
-    fun add(context: Context, siteRaw: String, username: String, password: String): Boolean {
-        val site = normalizeSite(siteRaw)
-        if (site.isBlank() || username.isBlank() || password.isEmpty()) return false
-        val entries = readAll(context).filterNot {
-            it.site == site && it.username == username
-        } + Entry(site, username, password)
-        return writeAll(context, entries)
+    fun list(context: Context): List<EntryMeta> = synchronized(lock) {
+        readAllOrNull(context).orEmpty()
+            .map { EntryMeta(it.site, it.username) }.sortedBy { it.site }
     }
 
+    fun add(context: Context, siteRaw: String, username: String, password: String): Boolean =
+        synchronized(lock) {
+            val site = normalizeSite(siteRaw)
+            if (site.isBlank() || username.isBlank() || password.isEmpty()) return false
+            // Refuse to overwrite an unreadable vault (would wipe saved logins).
+            val existing = readAllOrNull(context) ?: return false
+            val entries = existing.filterNot {
+                it.site == site && it.username == username
+            } + Entry(site, username, password)
+            writeAll(context, entries)
+        }
+
     fun delete(context: Context, site: String, username: String) {
-        writeAll(context, readAll(context).filterNot { it.site == site && it.username == username })
+        synchronized(lock) {
+            val existing = readAllOrNull(context) ?: return
+            writeAll(context, existing.filterNot { it.site == site && it.username == username })
+        }
     }
 
     /**
@@ -63,20 +73,26 @@ object CredentialVault {
      * (or a subdomain of it), so a model cannot trick the vault into typing a password
      * into some other site. Returns null when there is no safe match.
      */
-    internal fun findForPage(context: Context, siteRaw: String?, pageUrl: String): Entry? {
-        val pageHost = normalizeSite(pageUrl)
-        if (pageHost.isBlank()) return null
-        val wanted = siteRaw?.let { normalizeSite(it) }.orEmpty()
-        return readAll(context).firstOrNull { entry ->
-            (wanted.isBlank() || entry.site == wanted) &&
-                (pageHost == entry.site || pageHost.endsWith(".${entry.site}"))
+    internal fun findForPage(context: Context, siteRaw: String?, pageUrl: String): Entry? =
+        synchronized(lock) {
+            val uri = runCatching { URI(pageUrl.trim()) }.getOrNull() ?: return null
+            if (!uri.scheme.equals("https", ignoreCase = true)) return null
+            val pageHost = uri.host?.lowercase()?.trimEnd('.')
+                ?.removePrefix("www.").orEmpty()
+            if (pageHost.isBlank()) return null
+            val wanted = siteRaw?.let { normalizeSite(it) }.orEmpty()
+            readAllOrNull(context).orEmpty().firstOrNull { entry ->
+                (wanted.isBlank() || entry.site == wanted) &&
+                    (pageHost == entry.site || pageHost.endsWith(".${entry.site}"))
+            }
         }
-    }
 
-    private fun readAll(context: Context): List<Entry> {
+    /** Null = vault exists but could not be decrypted/parsed; empty = no vault yet. */
+    private fun readAllOrNull(context: Context): List<Entry>? {
         val blob = prefs(context).getString(KEY_BLOB, null) ?: return emptyList()
         return runCatching {
             val parts = blob.split(":", limit = 2)
+            require(parts.size == 2)
             val iv = Base64.decode(parts[0], Base64.NO_WRAP)
             val cipherText = Base64.decode(parts[1], Base64.NO_WRAP)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -87,7 +103,7 @@ object CredentialVault {
                 val o = array.getJSONObject(i)
                 Entry(o.optString("site"), o.optString("username"), o.optString("password"))
             }.filter { it.site.isNotBlank() }
-        }.getOrDefault(emptyList())
+        }.getOrNull()
     }
 
     private fun writeAll(context: Context, entries: List<Entry>): Boolean = runCatching {

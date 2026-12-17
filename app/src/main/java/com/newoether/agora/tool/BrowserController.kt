@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.os.Build
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -62,7 +61,7 @@ object BrowserController {
 
     private var webView: WebView? = null
     private var pageLoading = false
-    private var loadWaiters = mutableListOf<kotlin.coroutines.Continuation<Unit>>()
+    private var loadWaiters = mutableListOf<kotlinx.coroutines.CancellableContinuation<Unit>>()
 
     /** Current URL/title, updated by the client callbacks. */
     @Volatile var currentUrl: String = ""
@@ -88,6 +87,10 @@ object BrowserController {
     val status: StateFlow<String> = _status.asStateFlow()
     fun setStatus(value: String) { _status.value = value }
 
+    private fun agentBlocked(): String? =
+        if (_userControl.value) "User has control of the browser — agent paused. " +
+            "Wait until they hand control back." else null
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(context: Context): WebView {
         webView?.let { return it }
@@ -102,7 +105,9 @@ object BrowserController {
             builtInZoomControls = true
             displayZoomControls = false
             mediaPlaybackRequiresUserGesture = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            allowFileAccess = false
+            allowContentAccess = false
             cacheMode = WebSettings.LOAD_DEFAULT
             // A real mobile Chrome UA keeps sites serving their mobile, tappable layouts.
             userAgentString = userAgentString.replace("; wv", "")
@@ -115,6 +120,14 @@ object BrowserController {
             }
         }
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: android.webkit.WebResourceRequest?,
+            ): Boolean {
+                val scheme = request?.url?.scheme?.lowercase()
+                return scheme != "http" && scheme != "https"
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageLoading = true
                 currentUrl = url.orEmpty()
@@ -126,7 +139,7 @@ object BrowserController {
                 currentTitle = view?.title.orEmpty()
                 val waiters = loadWaiters
                 loadWaiters = mutableListOf()
-                waiters.forEach { it.resume(Unit) }
+                waiters.forEach { if (it.isActive) it.resume(Unit) }
             }
         }
         // Page-initiated downloads land in the same capped store as browser_download.
@@ -166,23 +179,28 @@ object BrowserController {
 
     /** Detach from UI, keeping the page/session alive offscreen. */
     suspend fun detach() {
-        withContext(Dispatchers.Main) {
-            val wv = webView ?: return@withContext
-            (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-            wv.measure(
-                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),
-            )
-            wv.layout(0, 0, 1080, 1920)
-        }
+        withContext(Dispatchers.Main) { detachNow() }
+    }
+
+    /** Synchronous detach; call only on the main thread (e.g. Activity.onDestroy). */
+    fun detachNow() {
+        val wv = webView ?: return
+        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+        wv.measure(
+            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),
+        )
+        wv.layout(0, 0, 1080, 1920)
     }
 
     private suspend fun awaitLoad(timeoutMs: Long) {
-        if (!pageLoading) return
-        withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine<Unit> { cont ->
-                loadWaiters.add(cont)
-                cont.invokeOnCancellation { loadWaiters.remove(cont) }
+        withContext(Dispatchers.Main) {
+            if (!pageLoading) return@withContext
+            withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine<Unit> { cont ->
+                    loadWaiters.add(cont)
+                    cont.invokeOnCancellation { loadWaiters.remove(cont) }
+                }
             }
         }
     }
@@ -208,7 +226,8 @@ object BrowserController {
         }
     }
 
-    suspend fun open(context: Context, url: String): String {
+    suspend fun open(context: Context, url: String, fromUser: Boolean = false): String {
+        if (!fromUser) agentBlocked()?.let { return it }
         val target = normalizeUrl(url)
         setStatus("Opening $target")
         withContext(Dispatchers.Main) {
@@ -218,10 +237,11 @@ object BrowserController {
         }
         awaitLoad(30_000)
         settle()
-        return snapshot(context)
+        return snapshotInternal(context)
     }
 
-    suspend fun back(context: Context): String {
+    suspend fun back(context: Context, fromUser: Boolean = false): String {
+        if (!fromUser) agentBlocked()?.let { return it }
         setStatus("Going back")
         withContext(Dispatchers.Main) {
             val wv = ensureWebView(context)
@@ -232,10 +252,11 @@ object BrowserController {
         }
         awaitLoad(15_000)
         settle()
-        return snapshot(context)
+        return snapshotInternal(context)
     }
 
-    suspend fun forward(context: Context): String {
+    suspend fun forward(context: Context, fromUser: Boolean = false): String {
+        if (!fromUser) agentBlocked()?.let { return it }
         setStatus("Going forward")
         withContext(Dispatchers.Main) {
             val wv = ensureWebView(context)
@@ -246,10 +267,11 @@ object BrowserController {
         }
         awaitLoad(15_000)
         settle()
-        return snapshot(context)
+        return snapshotInternal(context)
     }
 
-    suspend fun reload(context: Context): String {
+    suspend fun reload(context: Context, fromUser: Boolean = false): String {
+        if (!fromUser) agentBlocked()?.let { return it }
         setStatus("Reloading page")
         withContext(Dispatchers.Main) {
             val wv = ensureWebView(context)
@@ -258,7 +280,7 @@ object BrowserController {
         }
         awaitLoad(30_000)
         settle()
-        return snapshot(context)
+        return snapshotInternal(context)
     }
 
     /** Brief idle wait so JS-rendered pages paint before we snapshot. */
@@ -268,6 +290,11 @@ object BrowserController {
     }
 
     suspend fun snapshot(context: Context, maxTextChars: Int = 6_000): String {
+        agentBlocked()?.let { return it }
+        return snapshotInternal(context, maxTextChars)
+    }
+
+    private suspend fun snapshotInternal(context: Context, maxTextChars: Int = 6_000): String {
         if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
         val raw = eval(context, SNAPSHOT_JS)
         val jsonText = unwrap(raw)
@@ -305,6 +332,7 @@ object BrowserController {
     }
 
     suspend fun readText(context: Context, maxChars: Int = 12_000): String {
+        agentBlocked()?.let { return it }
         if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
         val raw = eval(context, READ_JS)
         val text = unwrap(raw)?.trim().orEmpty()
@@ -314,6 +342,7 @@ object BrowserController {
     }
 
     suspend fun click(context: Context, index: Int?, text: String?, selector: String?): String {
+        agentBlocked()?.let { return it }
         if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
         val script = when {
             index != null -> clickByIndexJs(index)
@@ -330,7 +359,7 @@ object BrowserController {
         delay(400)
         awaitLoad(20_000)
         settle()
-        return "Clicked: $result\n\n" + snapshot(context)
+        return "Clicked: $result\n\n" + snapshotInternal(context)
     }
 
     suspend fun type(
@@ -340,6 +369,7 @@ object BrowserController {
         text: String,
         submit: Boolean,
     ): String {
+        agentBlocked()?.let { return it }
         if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
         val script = when {
             index != null -> typeByIndexJs(index, text, submit)
@@ -354,10 +384,11 @@ object BrowserController {
         delay(400)
         awaitLoad(20_000)
         settle()
-        return "Typed into: $result${if (submit) " (submitted)" else ""}\n\n" + snapshot(context)
+        return "Typed into: $result${if (submit) " (submitted)" else ""}\n\n" + snapshotInternal(context)
     }
 
     suspend fun scroll(context: Context, direction: String, amount: Int?): String {
+        agentBlocked()?.let { return it }
         if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
         val px = (amount ?: 800).coerceIn(100, 5_000)
         val dy = when (direction.lowercase()) {
@@ -369,10 +400,11 @@ object BrowserController {
         setStatus("Scrolling " + direction.lowercase())
         eval(context, "window.scrollBy(0, $dy); 'ok'")
         delay(500)
-        return snapshot(context)
+        return snapshotInternal(context)
     }
 
     suspend fun waitFor(context: Context, seconds: Int?, selector: String?): String {
+        agentBlocked()?.let { return it }
         if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
         if (!selector.isNullOrBlank()) {
             val deadline = System.currentTimeMillis() + 20_000
@@ -386,11 +418,12 @@ object BrowserController {
             awaitLoad(10_000)
         }
         settle()
-        return snapshot(context)
+        return snapshotInternal(context)
     }
 
     /** PNG bytes of the current viewport, or null if the browser is not open. */
     suspend fun screenshotPng(context: Context): ByteArray? = withContext(Dispatchers.Main) {
+        if (_userControl.value) return@withContext null
         val wv = webView ?: return@withContext null
         val width = if (wv.width > 0) wv.width else 1080
         val height = if (wv.height > 0) wv.height else 1920
@@ -412,6 +445,7 @@ object BrowserController {
      * the current page is on the credential's own site.
      */
     suspend fun fillLogin(context: Context, site: String?, submit: Boolean): String {
+        agentBlocked()?.let { return it }
         if (!isOpen) return "Browser is not open yet. Call browser_open with a URL first."
         val entry = CredentialVault.findForPage(context, site, currentUrl)
             ?: return "No saved login in the vault matches the current page " +
@@ -422,8 +456,24 @@ object BrowserController {
         val script = """
             (function() {
               $CURSOR_JS
+              var expectedSite = ${JSONObject.quote(entry.site)};
+              var host = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+              if (location.protocol !== 'https:' ||
+                  (host !== expectedSite && !host.endsWith('.' + expectedSite))) {
+                return 'origin-mismatch';
+              }
               var pw = document.querySelector('input[type="password"]');
               if (!pw) return 'no-password-field';
+              if (pw.form && pw.form.action) {
+                try {
+                  var act = new URL(pw.form.action, location.href);
+                  var actHost = act.hostname.toLowerCase().replace(/^www\./, '');
+                  if (act.protocol !== 'https:' ||
+                      (actHost !== expectedSite && !actHost.endsWith('.' + expectedSite))) {
+                    return 'form-action-mismatch';
+                  }
+                } catch (e) { return 'form-action-mismatch'; }
+              }
               var inputs = Array.prototype.slice.call(
                 document.querySelectorAll('input:not([type="hidden"]):not([type="submit"])' +
                   ':not([type="button"]):not([type="checkbox"]):not([type="radio"])'));
@@ -444,6 +494,7 @@ object BrowserController {
                 el.dispatchEvent(new Event('input', {bubbles: true}));
                 el.dispatchEvent(new Event('change', {bubbles: true}));
               }
+              pw.setAttribute('data-agora-secret', '1');
               if (user) setVal(user, ${JSONObject.quote(entry.username)});
               setVal(pw, ${JSONObject.quote(entry.password)});
               var r = pw.getBoundingClientRect();
@@ -460,15 +511,15 @@ object BrowserController {
         """.trimIndent()
         val result = unwrap(eval(context, script))
         if (result != "ok") {
-            return "Saved login for ${entry.site} exists, but no password field was " +
-                "found on this page. Open the site's sign-in page first, then retry."
+            return "Saved login for ${entry.site} was not filled ($result). " +
+                "Open the site's own https sign-in page first, then retry."
         }
         delay(600)
         awaitLoad(20_000)
         settle()
         return "Filled the saved login for ${entry.site}" +
             (if (submit) " and submitted" else "") +
-            ". Credentials were not shown.\n\n" + snapshot(context)
+            ". Credentials were not shown.\n\n" + snapshotInternal(context)
     }
 
     // --- Downloads: capped, app-specific storage ---
@@ -502,9 +553,11 @@ object BrowserController {
     }
 
     fun deleteDownload(context: Context, name: String): String {
-        val dir = downloadDir(context)
-        val file = File(dir, File(name).name)
-        if (!file.exists()) return "No download named '$name'. " + listDownloads(context)
+        val dir = downloadDir(context).canonicalFile
+        val file = File(dir, File(name).name).canonicalFile
+        if (file.parentFile != dir || !file.isFile) {
+            return "No download named '$name'. " + listDownloads(context)
+        }
         val sizeMb = file.length() / (1024.0 * 1024)
         return if (file.delete()) {
             "Deleted ${file.name} (%.2f MB freed).\n".format(sizeMb) + listDownloads(context)
@@ -688,31 +741,34 @@ object BrowserController {
           var nodes = document.querySelectorAll(
             'a[href], button, input, textarea, select, [role="button"], [role="link"], [onclick], summary'
           );
+          document.querySelectorAll('[data-agora-idx]').forEach(function(n) {
+            n.removeAttribute('data-agora-idx');
+          });
           var idx = 0;
-          nodes.forEach(function(el) {
+          for (var ni = 0; ni < nodes.length && idx < 120; ni++) {
+            var el = nodes[ni];
             var r = el.getBoundingClientRect();
             var style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden') return;
-            if (r.width === 0 && r.height === 0) return;
+            if (style.display === 'none' || style.visibility === 'hidden') continue;
+            if (r.width === 0 && r.height === 0) continue;
             el.setAttribute('data-agora-idx', String(idx));
             var kind = el.tagName.toLowerCase();
             if (kind === 'input') kind = 'input:' + (el.type || 'text');
-            var label = (el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('aria-label') ||
+            var isSecret = el.type === 'password' ||
+              el.getAttribute('data-agora-secret') === '1';
+            var label = (el.innerText || (isSecret ? '' : el.value) || el.getAttribute('aria-label') ||
                          el.placeholder || el.title || '').trim().replace(/\s+/g, ' ').slice(0, 80);
             var extra = '';
-            if (el.tagName === 'A' && el.href) extra = el.href.slice(0, 120);
+            if (isSecret) extra = el.value ? 'value: •••••••• (hidden)' : 'password field';
+            else if (el.tagName === 'A' && el.href) extra = el.href.slice(0, 120);
             else if (el.placeholder) extra = 'placeholder: ' + el.placeholder.slice(0, 60);
-            else if (kind === 'input:password') extra = el.value ? 'value: •••••••• (hidden)' : 'password field';
             else if (el.value && kind.indexOf('input') === 0) extra = 'value: ' + String(el.value).slice(0, 60);
             els.push({i: idx, kind: kind, label: label, extra: extra});
             idx++;
-            if (idx >= 120) return;
-          });
+          }
           var text = '';
           if (document.body) {
-            var clone = document.body.cloneNode(true);
-            clone.querySelectorAll('script, style, noscript, svg').forEach(function(n) { n.remove(); });
-            text = (clone.innerText || '').replace(/\n{3,}/g, '\n\n').trim().slice(0, 20000);
+            text = (document.body.innerText || '').replace(/\n{3,}/g, '\n\n').trim().slice(0, 20000);
           }
           return JSON.stringify({
             url: location.href, title: document.title, elements: els, text: text
@@ -764,7 +820,9 @@ object BrowserController {
           el.scrollIntoView({block: 'center'});
           var r = el.getBoundingClientRect();
           agoraCursor(r.left + r.width / 2, r.top + r.height / 2);
-          var label = (el.innerText || el.value || el.getAttribute('aria-label') || el.tagName)
+          var label = (el.innerText ||
+            (el.type === 'password' || el.getAttribute('data-agora-secret') === '1' ? '' : el.value) ||
+            el.getAttribute('aria-label') || el.tagName)
             .trim().replace(/\s+/g, ' ').slice(0, 80);
           el.focus && el.focus();
           ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function(type) {
@@ -810,11 +868,17 @@ object BrowserController {
           agoraCursor(r.left + Math.min(24, r.width / 2), r.top + r.height / 2);
           el.focus();
           var value = ${JSONObject.quote(text)};
-          var proto = el.tagName === 'TEXTAREA'
-            ? window.HTMLTextAreaElement.prototype
-            : window.HTMLInputElement.prototype;
-          var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-          if (setter && setter.set) setter.set.call(el, value); else el.value = value;
+          if (el.isContentEditable) {
+            el.textContent = value;
+          } else if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+            var proto = el instanceof HTMLTextAreaElement
+              ? window.HTMLTextAreaElement.prototype
+              : window.HTMLInputElement.prototype;
+            var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (setter && setter.set) setter.set.call(el, value); else el.value = value;
+          } else {
+            el.value = value;
+          }
           el.dispatchEvent(new Event('input', {bubbles: true}));
           el.dispatchEvent(new Event('change', {bubbles: true}));
           var label = (el.getAttribute('aria-label') || el.placeholder || el.name || el.tagName)

@@ -16,6 +16,8 @@ import com.newoether.agora.tool.BrowserController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /**
@@ -27,11 +29,15 @@ import kotlinx.coroutines.launch
  */
 class BrowserActivity : Activity() {
 
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var collectJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setFlags(
+            android.view.WindowManager.LayoutParams.FLAG_SECURE,
+            android.view.WindowManager.LayoutParams.FLAG_SECURE,
+        )
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -43,13 +49,15 @@ class BrowserActivity : Activity() {
             hint = "URL"
             textSize = 13f
             maxLines = 1
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_URI
             setText(BrowserController.currentUrl)
             imeOptions = EditorInfo.IME_ACTION_GO
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) {
                     val target = text.toString()
-                    if (target.isNotBlank()) scope.launch { BrowserController.open(this@BrowserActivity, target) }
+                    if (target.isNotBlank()) scope.launch { BrowserController.open(this@BrowserActivity, target, fromUser = true) }
                     true
                 } else false
             }
@@ -58,9 +66,9 @@ class BrowserActivity : Activity() {
             text = label
             setOnClickListener { scope.launch { action() } }
         }
-        bar.addView(barButton("‹") { BrowserController.back(this@BrowserActivity) })
-        bar.addView(barButton("›") { BrowserController.forward(this@BrowserActivity) })
-        bar.addView(barButton("⟳") { BrowserController.reload(this@BrowserActivity) })
+        bar.addView(barButton("‹") { BrowserController.back(this@BrowserActivity, fromUser = true) })
+        bar.addView(barButton("›") { BrowserController.forward(this@BrowserActivity, fromUser = true) })
+        bar.addView(barButton("⟳") { BrowserController.reload(this@BrowserActivity, fromUser = true) })
         bar.addView(urlField)
         bar.addView(Button(this).apply {
             text = "Vault"
@@ -166,11 +174,13 @@ class BrowserActivity : Activity() {
     }
 
     override fun onDestroy() {
-        collectJob?.cancel()
         // Handing the screen away must not leave the agent paused forever.
         if (BrowserController.userControl.value) BrowserController.setUserControl(false)
-        // Keep the page/session alive offscreen for the model's next tool call.
-        scope.launch { BrowserController.detach() }
+        // Synchronous detach (main thread) so a recreated Activity cannot race it;
+        // keep the page/session alive offscreen for the model's next tool call.
+        BrowserController.detachNow()
+        collectJob?.cancel()
+        scope.cancel()
         super.onDestroy()
     }
 }
